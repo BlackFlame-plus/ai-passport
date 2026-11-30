@@ -11,6 +11,23 @@ endif()
 set(_P "${PASSPORT_PROJECT_ROOT}")
 set(_HP "${_P}/host_preview")
 
+# Gzip phone_setup.html the same way the device build does (mtime 0).
+set(_PHONE_HTML "${_P}/main/apps/home/phone_setup.html")
+set(_PHONE_GZ_DIR "${_HP}/.cache")
+set(_PHONE_GZ "${_PHONE_GZ_DIR}/phone_setup.html.gz")
+file(MAKE_DIRECTORY "${_PHONE_GZ_DIR}")
+find_package(Python3 COMPONENTS Interpreter REQUIRED)
+add_custom_command(
+  OUTPUT "${_PHONE_GZ}"
+  COMMAND "${Python3_EXECUTABLE}" -c
+          "import gzip,sys;open(sys.argv[2],'wb').write(gzip.compress(open(sys.argv[1],'rb').read(),9,mtime=0))"
+          "${_PHONE_HTML}" "${_PHONE_GZ}"
+  DEPENDS "${_PHONE_HTML}"
+  VERBATIM
+  COMMENT "host_preview: gzip phone_setup.html"
+)
+add_custom_target(host_preview_phone_setup_gz DEPENDS "${_PHONE_GZ}")
+
 set(PASSPORT_HOST_PREVIEW_SOURCES
   # Host-only shims (still this repo)
   "${_HP}/shims/character_embed_host.c"
@@ -19,6 +36,9 @@ set(PASSPORT_HOST_PREVIEW_SOURCES
   "${_HP}/shims/bsp_audio_shim.c"
   "${_HP}/shims/game_audio_shim.c"
   "${_HP}/shims/wifi_picker_shim.cc"
+  "${_HP}/shims/grok_config_shim.c"
+  "${_HP}/shims/phone_assets_host.c"
+  "${_HP}/shims/host_preview_setup.cc"
   # Apps not yet listed below (radio/voice/xiaozhi/muse/netease)
   "${_HP}/shims/registry_placeholders.cc"
 
@@ -36,6 +56,7 @@ set(PASSPORT_HOST_PREVIEW_SOURCES
   "${_P}/main/apps/home/app_home.cc"
   "${_P}/main/apps/home/home_profile.c"
   "${_P}/main/apps/home/home_clock.c"
+  "${_P}/main/apps/home/home_upload.cc"
   "${_P}/main/apps/home/character/character_catalog.c"
   "${_P}/main/apps/home/character/character_pack.c"
   "${_P}/main/apps/home/character/character_player.c"
@@ -71,11 +92,15 @@ set(PASSPORT_HOST_PREVIEW_SOURCES
   "${_P}/main/fonts/buddy_font_16.c"
   "${_P}/main/fonts/ui_font_20.c"
   "${_P}/main/fonts/ui_digits_32.c"
+
+  # Host cJSON (same vendor tree the unit tests use)
+  "${_P}/tests/vendor/cjson/cJSON.c"
 )
 
 set(PASSPORT_HOST_PREVIEW_INCLUDE_DIRS
   "${_HP}/include"
   "${_P}/components/passport_muse/include"
+  "${_P}/components/esp-wifi-connect/include"
   "${_P}/main"
   "${_P}/main/ui"
   "${_P}/main/fonts"
@@ -85,6 +110,7 @@ set(PASSPORT_HOST_PREVIEW_INCLUDE_DIRS
   "${_P}/main/apps/home/character"
   "${_P}/main/apps/home/character/miniz"
   "${_P}/main/apps/voice"
+  "${_P}/main/apps/xiaozhi"
   "${_P}/main/apps/game"
   "${_P}/main/apps/games"
   "${_P}/main/apps/pomodoro"
@@ -92,8 +118,14 @@ set(PASSPORT_HOST_PREVIEW_INCLUDE_DIRS
   "${_P}/main/apps/reminders"
   "${_P}/main/apps/lists"
   "${_P}/main/apps/sound_jump"
+  "${_P}/tests/vendor/cjson"
 )
 
 set(PASSPORT_HOST_PREVIEW_DEFINITIONS
   SPIFFS_BASE="/storage"
+  PASSPORT_HOST_PREVIEW=1
 )
+
+# Exposed so DevTools CMake can depend on the gzipped page before linking.
+set(PASSPORT_HOST_PREVIEW_EXTRA_TARGETS host_preview_phone_setup_gz)
+set(PASSPORT_HOST_PREVIEW_PHONE_SETUP_GZ "${_PHONE_GZ}")
