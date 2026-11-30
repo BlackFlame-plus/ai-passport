@@ -15,6 +15,9 @@ trap 'rm -rf -- "$test_dir"' EXIT
     -fsanitize=address,undefined -g -Itests/registry_mocks -Imain \
     tests/test_app_registry.cc -o "$test_dir/registry"
 "$test_dir/registry"
+"${CXX:-c++}" -std=c++17 -Wall -Wextra -Werror -Itests/registry_mocks -Imain \
+    tests/test_games_menu.cc -o "$test_dir/games-menu"
+"$test_dir/games-menu"
 python3 tools/generate_ui_sfx.py --check
 "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined \
     -Itests/game_audio_mocks -Imain tests/test_ui_sfx.c -lm -o "$test_dir/ui-sfx"
@@ -116,6 +119,18 @@ python3 tests/test_muse_queue.py
 python3 tests/test_bsp_audio_profiles.py
 python3 tests/test_memory_telemetry.py
 python3 tests/test_radio_lifecycle.py
+"${CC:-cc}" -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -g \
+    -Imain -Imain/apps/home/character/miniz \
+    tests/test_character_home.c \
+    main/apps/home/character/character_catalog.c \
+    main/apps/home/character/character_pack.c \
+    main/apps/home/character/character_player.c \
+    main/apps/home/character/character_png.c \
+    main/apps/home/character/home_layout.c \
+    main/apps/home/character/home_triggers.c \
+    main/apps/home/character/miniz/miniz_tinfl.c \
+    -o "$test_dir/character-home"
+"$test_dir/character-home"
 python3 tests/test_home_portrait_lifecycle.py
 python3 tests/test_voice_startup.py
 "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -g \
