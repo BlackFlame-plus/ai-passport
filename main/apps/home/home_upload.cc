@@ -8,6 +8,9 @@
 #include "passport_muse.h"
 #include "apps/xiaozhi/grok_config.h"
 #include "ui/ui_palette.h"
+#ifdef PASSPORT_HOST_PREVIEW
+#include "host_phone_assets.h"
+#endif
 
 #include <cJSON.h>
 #include <cstdio>
@@ -55,16 +58,29 @@ static bool token_ok(httpd_req_t *req) {
 // ---------------------------------------------------------------------------
 // Phone-side crop, pixel grid and four-tone quantization; upload packed 2bpp indices.
 // ---------------------------------------------------------------------------
+#ifndef PASSPORT_HOST_PREVIEW
 extern const char phone_page_start[] asm("_binary_phone_setup_html_gz_start");
 extern const char phone_page_end[] asm("_binary_phone_setup_html_gz_end");
 extern const char cities_start[] asm("_binary_cities_json_gz_start");
 extern const char cities_end[] asm("_binary_cities_json_gz_end");
+#endif
 static std::atomic<int> s_network_state{0}; // 0 idle, 1 connecting, 2 verified, 3 failed
 static std::atomic<int64_t> s_finish_at{0};
 static bool s_had_saved = false;
 static std::string s_target_ssid;
 static std::mutex s_network_mutex;
 static std::vector<SsidItem> s_saved_networks;
+
+static bool host_header_allowed(const char *host) {
+    if (!host) return false;
+    if (!strcmp(host, "192.168.4.1") || !strcmp(host, "192.168.4.1:80")) return true;
+#ifdef PASSPORT_HOST_PREVIEW
+    // Computer browser hits the DevTools httpd stub on loopback (any port).
+    if (!strncmp(host, "127.0.0.1", 9) && (host[9] == '\0' || host[9] == ':')) return true;
+    if (!strncmp(host, "localhost", 9) && (host[9] == '\0' || host[9] == ':')) return true;
+#endif
+    return false;
+}
 
 // ---------------------------------------------------------------------------
 // 处理器
@@ -89,7 +105,7 @@ static esp_err_t handler_captive(httpd_req_t *req) {
 static esp_err_t handler_index(httpd_req_t *req) {
     char host[64];
     if (httpd_req_get_hdr_value_str(req, "Host", host, sizeof(host)) != ESP_OK ||
-        (strcmp(host, "192.168.4.1") && strcmp(host, "192.168.4.1:80")))
+        !host_header_allowed(host))
         return handler_captive(req);
     httpd_resp_set_type(req, "text/html; charset=utf-8");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store, max-age=0");
@@ -100,7 +116,13 @@ static esp_err_t handler_index(httpd_req_t *req) {
     std::snprintf(cookie, sizeof(cookie), "pt=%lu; Path=/; SameSite=Strict",
                   (unsigned long)s_token);
     httpd_resp_set_hdr(req, "Set-Cookie", cookie);
+#ifdef PASSPORT_HOST_PREVIEW
+    size_t phone_len = 0;
+    const char *phone = host_phone_setup_gz(&phone_len);
+    return httpd_resp_send(req, phone, static_cast<ssize_t>(phone_len));
+#else
     return httpd_resp_send(req, phone_page_start, phone_page_end - phone_page_start);
+#endif
 }
 
 static esp_err_t handler_cities(httpd_req_t *req) {
@@ -108,7 +130,13 @@ static esp_err_t handler_cities(httpd_req_t *req) {
     httpd_resp_set_hdr(req, "Content-Encoding", "gzip");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     // Browser decompresses; serve straight from flash, never inflate in C3 RAM.
+#ifdef PASSPORT_HOST_PREVIEW
+    size_t cities_len = 0;
+    const char *cities = host_cities_gz(&cities_len);
+    return httpd_resp_send(req, cities, static_cast<ssize_t>(cities_len));
+#else
     return httpd_resp_send(req, cities_start, cities_end - cities_start);
+#endif
 }
 
 static esp_err_t handler_profile_get(httpd_req_t *req) {
@@ -678,8 +706,18 @@ esp_err_t home_upload_start(void) {
         }
     }
 
-    snprintf(s_url, sizeof(s_url), "http://%s",
-             "192.168.4.1");
+    {
+        // Device AP URL stays 192.168.4.1; host preview returns 127.0.0.1:<port>/.
+        const std::string web = WifiManager::GetInstance().GetApWebUrl();
+        if (!web.empty()) {
+            std::snprintf(s_url, sizeof(s_url), "%s", web.c_str());
+            // Prefer no trailing slash in the status string (matches prior device form).
+            const size_t n = std::strlen(s_url);
+            if (n > 8 && s_url[n - 1] == '/') s_url[n - 1] = '\0';
+        } else {
+            std::snprintf(s_url, sizeof(s_url), "http://192.168.4.1");
+        }
+    }
     ESP_LOGI(TAG, "Upload server started at %s", s_url);
     return ESP_OK;
 }

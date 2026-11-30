@@ -1,16 +1,9 @@
-#include "apps/home/home_upload.h"
 #include "apps/home/home_weather.h"
 
 #include <stdio.h>
 #include <string.h>
 
-esp_err_t home_upload_start(void) { return ESP_OK; }
-void home_upload_stop(void) {}
-bool home_upload_active(void) { return false; }
-bool home_upload_busy(void) { return false; }
-bool home_upload_network_verified(void) { return false; }
-bool home_upload_finished(void) { return false; }
-const char *home_upload_url(void) { return ""; }
+/* Real home_upload.cc is compiled for host preview; only weather stays stubbed. */
 
 static home_weather_t s_weather = {
     .valid = true,

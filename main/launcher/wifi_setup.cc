@@ -12,6 +12,9 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include <atomic>
+#include <cstdio>
+#include <cstring>
+#include <string>
 
 namespace {
 std::atomic<bool> s_required{false};
@@ -59,7 +62,19 @@ void wifi_setup_start(void) {
     lv_obj_set_pos(ssid, 8, 110);
     lv_obj_set_width(ssid, 224);
     line("2 手机浏览器打开",158,UI_TEXT_DIM);
-    line("192.168.4.1",190,UI_ACCENT,&ui_digits_32);
+    // Device: 192.168.4.1. Host preview: loopback URL from GetApWebUrl()/home_upload_url().
+    {
+        std::string web = home_upload_url();
+        if (web.empty()) web = wifi.GetApWebUrl();
+        const char *display = web.c_str();
+        if (!std::strncmp(display, "http://", 7)) display += 7;
+        static char shown[48];
+        std::snprintf(shown, sizeof(shown), "%s", display);
+        const size_t n = std::strlen(shown);
+        if (n > 0 && shown[n - 1] == '/') shown[n - 1] = '\0';
+        const bool compact = !std::strcmp(shown, "192.168.4.1");
+        line(shown, 190, UI_ACCENT, compact ? &ui_digits_32 : &buddy_font_16);
+    }
     s_status=line(err==ESP_OK?"提示无互联网时选保留":"服务未启动，确定重试",242,UI_TEXT_DIM);
     lv_obj_set_height(s_status,22);lv_label_set_long_mode(s_status,LV_LABEL_LONG_DOT);
     ui_pixel_footer(s_screen,"配网、资料、名片一起设置",s_required?"长按确定跳过配网":"长按确定返回首页",&buddy_font_16);
