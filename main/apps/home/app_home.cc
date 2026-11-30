@@ -1,35 +1,12 @@
-// 首页(个人主页)应用。
-//
-// 小内存约束下的三条硬规矩(改动时请保持):
-//   1. 头像索引静态存放；显示缓冲仅在首页分配，离开首页即释放;
-//   2. 文件 IO(读头像)与网络 IO(拉天气)一律在**不持 LVGL 锁**时完成;
-//   3. stop() 必须删屏,与 Launcher 的 launcher_ui_hide() 同理,C3 内部堆没有余量
-//      同时容纳两个应用的界面。
-//
-// 2026-09-13 视觉精致化(全部为"对象拼画 + 低频动画",无 canvas/图片资源):
-//   - 昼夜主题:任务里每小时核对,19 点~次日 6 点切夜景(ui_pixel 主题系统);
-//   - 天气卡左侧画像素天气图标(晴/少云/阴/雾/雨/雪/雷),拉取中显示四点 spinner;
-//   - 无头像空态换全机吉祥物(会眨眼的像素小电视),替代灰色剪影;
-//   - 底部白字加墨色错位硬阴影,压在草地上也清晰。
-//
-// 2026-09-13 晚 · 首页版式重构(上中下三层,用户定稿):
-//   顶部:像素块大时钟(5×7 字模拼块,真·像素粗体,直接画在天空上)+ 日期行;
-//   中部:组合卡 = 左头像(橙框) + 右侧 天气图标/短语 + 城市 + 温度 + 湿度·风级一行
-//        (原两张统计卡降维合并进这一行);
-//   底部:名牌卡 = 姓名(20px 标题字) + 个性签名,浮在天空上,草地只留按键提示。
-//
-// 2026-09-13 深夜 · 绿磷光锁屏改版(参照用户提供的复古终端风参考图):
-//   整页黑底 + 磷光绿单色,三列布局:
-//   左卡(104×202):人像区(96×140,头像经亮度阈值转 A8 单色) + 姓名 + 签名;
-//   右列(120 宽):点阵时钟卡(5×7 字模,每格画 4×4 光点) / 日期+城市+Wi-Fi 卡 /
-//                天气卡(单色图标 + 温度 + 短语 + 分隔线 + 风向·风级);
-//   底部:240×108 A8 艺术底图全宽出血(tools/gen_band_art.py 生成,内置两张,
-//        长按上键切换),电池悬浮在底图右上,按键提示压在底图下缘黑条上。
-//   美术显示走 LVGL A8 快速路径(alpha 蒙版 + image_recolor 纯色),已核对
-//   lv_draw_sw_img.c:233 与 lv_draw_sw_blend_to_rgb565.c。
+// Illustrated home: JPEG terrace, one character sprite, LVGL text.
+// stop() deletes the screen and frees the frame buffer. This chip cannot keep
+// two app UIs in the internal heap. Network and PNG decode stay off the LVGL lock.
 #include "apps/home/app_home.h"
 
-#include "apps/home/band_art.h"
+#include "apps/home/character/character_embed.h"
+#include "apps/home/character/character_player.h"
+#include "apps/home/character/character_png.h"
+#include "apps/home/character/home_triggers.h"
 #include "apps/home/home_clock.h"
 #include "apps/home/home_profile.h"
 #include "apps/home/home_upload.h"
@@ -57,7 +34,6 @@ extern "C" {
 #include "bsp_battery.h"
 }
 
-#include <algorithm>
 #include <ctime>
 #include <atomic>
 #include <cstdio>
@@ -69,29 +45,8 @@ namespace {
 
 constexpr char kTag[] = "app_home";
 
-// A8 artwork encodes highlights: keep a dark home scene even in the light theme.
-#define kBg (ui_theme_color_on_dark(UI_COLOR_BG))
-#define kPhos (ui_theme_color_on_dark(UI_COLOR_TEXT))
-#define kPhosDim (ui_theme_color_on_dark(UI_COLOR_TEXT_DIM))
-#define kPhosBorder (ui_theme_color_on_dark(UI_COLOR_BORDER))
-#define kClock (ui_theme_get() == UI_THEME_NEON ? UI_ACCENT : ui_theme_get() == UI_THEME_PLAYFUL ? ui_theme_color_on_dark(UI_COLOR_SECONDARY) : kPhos)
-#define kBand (ui_theme_get() == UI_THEME_NEON ? UI_SECONDARY : ui_theme_get() == UI_THEME_PLAYFUL ? ui_theme_color_on_dark(UI_COLOR_SUCCESS) : UI_AMBER)
-#define kTemperature (ui_theme_is_multicolor() ? ui_theme_color_on_dark(UI_COLOR_TERTIARY) : kPhos)
-#define kWeatherAccent (ui_theme_color_on_dark(ui_theme_get() == UI_THEME_NEON ? UI_COLOR_SUCCESS : UI_COLOR_ACCENT))
-
-// 兼容既有更新函数的语义色:磷光风格里"强调/在线"都是亮绿,弱化都是暗绿。
-#define kText (kPhos)
-#define kSub (kPhosDim)
-#define kMuted (kPhosDim)
-#define kAccent (kPhos)
-#define kOnline (kPhos)
-#define kOffline (kPhosDim)
-
-// 版式栅格:所有元素都挂在这几个常量上,改一个边距整屏跟着走,不再散落硬编码。
-constexpr int kMargin = 12;
-constexpr int kContentW = 240 - kMargin * 2;  // 216
-constexpr int kInfoLeft = 118; // Visible left edge of time, date and location pin.
-constexpr int kClockSlotOffset[5] = {0, 27, 55, 62, 89};
+#define kPhos HOME_INK
+#define kPhosDim HOME_INK_DIM
 
 constexpr int64_t kWeatherFirstDelayMs = 15000;
 // 亮屏时天气每 15 分钟自动刷新(Open-Meteo 当前值本身按 15 分钟更新);
@@ -135,66 +90,41 @@ struct WeatherSchedule {
 };
 WeatherSchedule s_weather_schedule;
 
-// Packed two-bit tone indices; the theme supplies colors at display time.
-// Home owns this buffer only while its screen/worker are alive.
-uint8_t *s_portrait_packed = nullptr;
-
-esp_err_t read_portrait(bool present) {
-    if (!present) return ESP_FAIL;
-    if (!s_portrait_packed)
-        s_portrait_packed = static_cast<uint8_t *>(malloc(HOME_AVATAR_BYTES));
-    if (!s_portrait_packed) return ESP_ERR_NO_MEM;
-    return home_profile_read_avatar(s_portrait_packed, HOME_AVATAR_BYTES);
-}
-// 显示用 A8 展开:LVGL 软渲染 A8 快速路径(alpha 蒙版 + recolor 磷光绿纯色)。
-// 2026-09-13 改为堆分配(home_start 申请 / home_stop 归还):14.4KB 常驻 .bss
-// 会直接从堆里扣掉,而小智等应用恰恰在这块内存上跑 Opus 编码器 —— 之前
-// largest 只剩 22KB,编码器(需约 25KB 连续块)必然 open 失败。首页与其它
-// 应用互斥运行,切走时归还,谁在用谁付钱。
-uint8_t *s_portrait_pixels = nullptr;
-lv_image_dsc_t s_portrait_dsc;
+character_pack_t s_pack;
+character_player_t s_player;
+home_trigger_t s_trigger;
+bool s_pack_ready = false;
+uint8_t *s_frame = nullptr;
+lv_image_dsc_t s_frame_dsc;
+lv_obj_t *s_character = nullptr;
 
 std::atomic<bool> s_home_active{false};
 // 界面存活开关:home_task 每轮持锁刷新前检查,stop() 删屏前置 false。
 // 解决"stop 超时后任务仍活着却去写已删除 label"这一类的 use-after-free。
 std::atomic<bool> s_ui_alive{false};
 std::atomic<bool> s_force_weather{false};
-int64_t s_manual_weather_ms = -30000;
 TaskHandle_t s_task_handle = nullptr;
 std::atomic<bool> s_worker_running{false};
-uint8_t s_detail_mode = 0;
 
 lv_obj_t *s_screen = nullptr;
-lv_obj_t *s_avatar_img = nullptr;      // Indexed portrait with a transparent background.
-lv_obj_t *s_portrait_ph = nullptr;     // 无头像占位文字
+lv_obj_t *s_lbl_clock = nullptr;
 lv_obj_t *s_lbl_date = nullptr;
 lv_obj_t *s_wifi_bars[3] = {nullptr, nullptr, nullptr};
 ui_pixel_battery_t s_batt = {nullptr, nullptr};
-lv_obj_t *s_band_img = nullptr;        // 底部艺术底图
 bool s_share_visible = false;
 uint8_t s_share_index = 0;
-
-// ---- 像素点阵时钟:4 个数字槽 + 冒号槽(槽 2),5×7 字模,每格一个 4×4 光点 ----
-lv_obj_t *s_clk_slots[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
-lv_obj_t *s_clk_colon[2] = {nullptr, nullptr};   // 冒号两点,每秒呼吸
-char s_clk_slot_char[5] = {0, 0, 0, 0, 0};       // 各槽当前字符,变化才重绘
-bool s_clk_colon_on = false;
+char s_clock_text[8] = {};
+char s_date_text[32] = {};
+bool s_clock_synced = false;
+int s_batt_soc = -999;
+int s_wifi_level = -1;
 
 lv_obj_t *s_lbl_name = nullptr;
-lv_obj_t *s_lbl_sig = nullptr;
-lv_obj_t *s_wicon_zone = nullptr;    // Weather glyph: 22×22, drawn without child objects.
+lv_obj_t *s_wicon_zone = nullptr;
 lv_obj_t *s_lbl_city = nullptr;
 lv_obj_t *s_lbl_wtext = nullptr;
 lv_obj_t *s_lbl_temp = nullptr;
-lv_obj_t *s_lbl_humidity = nullptr;  // 湿度 (网格第 1 行左)
-lv_obj_t *s_lbl_wind = nullptr;      // 风向 (网格第 1 行右)
-lv_obj_t *s_lbl_feels = nullptr;     // 体感 (网格第 2 行左)
-lv_obj_t *s_lbl_stat = nullptr;      // 状态 (网格第 2 行右)
-lv_obj_t *s_lbl_footer = nullptr;
-
-// 底部艺术底图:0=城市夜景 1=山湖月色(均内置 flash);将来可扩展用户上传槽。
-uint8_t s_band_index = 0;
-lv_image_dsc_t s_band_dsc[2];
+lv_obj_t *s_lbl_wind = nullptr;
 
 // Weather artwork is drawn in the existing zone; no retained blocks or bitmap.
 uint16_t s_wicon_code = 0;
@@ -203,54 +133,60 @@ uint8_t s_spin_phase = 0;
 bool s_wicon_spinning = false;
 bool s_weather_fetching = false;
 
-void expand_portrait(void) {
-    if (!s_portrait_pixels || !s_portrait_packed) return;
-    lv_image_cache_drop(&s_portrait_dsc);
-    if (s_portrait_packed[4] == 0) {
-        // Preserve LVGL's original RGB565 alpha blending, including its rounding.
-        for (size_t pixel = 0; pixel < HOME_PORTRAIT_PIXELS; ++pixel)
-            s_portrait_pixels[pixel] = home_portrait_index(s_portrait_packed, pixel) * 85;
-        return;
+void character_hide_locked(void) {
+    if (s_character) {
+        lv_image_set_src(s_character, nullptr);
+        lv_obj_add_flag(s_character, LV_OBJ_FLAG_HIDDEN);
     }
-    memset(s_portrait_pixels, 0, HOME_PORTRAIT_I4_BYTES);
-    auto *palette = reinterpret_cast<lv_color32_t *>(s_portrait_pixels);
-    for (uint8_t i = 1; i <= 4; ++i)
-        palette[i] = lv_color_to_32(lv_color_hex(ui_theme_portrait_subject_color(i - 1)), LV_OPA_COVER);
-    for (size_t pixel = 0; pixel < HOME_PORTRAIT_PIXELS; pixel += 2)
-        s_portrait_pixels[64 + pixel / 2] = (home_portrait_index(s_portrait_packed, pixel) << 4) |
-            home_portrait_index(s_portrait_packed, pixel + 1);
+    lv_image_cache_drop(&s_frame_dsc);
 }
 
-// 无头像时显示占位文字(磷光风格不用彩色吉祥物)。
-void apply_avatar(bool have_image) {
-    have_image = have_image && s_portrait_packed;
-    const bool legacy = have_image && s_portrait_packed[4] == 0;
-    const size_t bytes = legacy ? HOME_PORTRAIT_PIXELS : HOME_PORTRAIT_I4_BYTES;
-    if (have_image && s_portrait_pixels && s_portrait_dsc.data_size != bytes) {
-        lv_image_set_src(s_avatar_img, nullptr);
-        lv_image_cache_drop(&s_portrait_dsc);
-        free(s_portrait_pixels);
-        s_portrait_pixels = nullptr;
+bool character_prepare(uint16_t *width, uint16_t *height, const uint8_t **pixels) {
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        const character_frame_t *frame = character_player_frame(&s_player);
+        if (!frame) return false;
+        if (frame->raw && frame->width && frame->height) {
+            *width = frame->width;
+            *height = frame->height;
+            *pixels = frame->raw;
+            return true;
+        }
+        if (frame->png) {
+            if (!s_frame) s_frame = static_cast<uint8_t *>(malloc(CHARACTER_FRAME_BYTES));
+            if (s_frame &&
+                character_png_decode(frame->png, frame->png_size, s_frame, CHARACTER_FRAME_BYTES,
+                                     width, height) == 0) {
+                *pixels = s_frame;
+                return true;
+            }
+        }
+        character_player_reject_shown(&s_player);
     }
-    if (have_image && !s_portrait_pixels) {
-        s_portrait_pixels = static_cast<uint8_t *>(malloc(bytes));
-        s_portrait_dsc.data = s_portrait_pixels;
-        if (!s_portrait_pixels) ESP_LOGW(kTag, "portrait buffer unavailable; using placeholder");
-    }
-    if (have_image && s_portrait_pixels != nullptr) {
-        s_portrait_dsc.header.cf = legacy ? LV_COLOR_FORMAT_A8 : LV_COLOR_FORMAT_I4;
-        s_portrait_dsc.header.stride = legacy ? HOME_PORTRAIT_W : HOME_PORTRAIT_W / 2;
-        s_portrait_dsc.data_size = bytes;
-        lv_obj_set_style_image_recolor(s_avatar_img, lv_color_hex(ui_theme_portrait_color(3)), 0);
-        expand_portrait();
-        lv_image_set_src(s_avatar_img, &s_portrait_dsc);
-        lv_obj_clear_flag(s_avatar_img, LV_OBJ_FLAG_HIDDEN);
-        if (s_portrait_ph) lv_obj_add_flag(s_portrait_ph, LV_OBJ_FLAG_HIDDEN);
-    } else {
-        lv_image_set_src(s_avatar_img, nullptr);
-        lv_obj_add_flag(s_avatar_img, LV_OBJ_FLAG_HIDDEN);
-        if (s_portrait_ph) lv_obj_clear_flag(s_portrait_ph, LV_OBJ_FLAG_HIDDEN);
-    }
+    return false;
+}
+
+void character_commit_locked(uint16_t width, uint16_t height, const uint8_t *pixels) {
+    s_frame_dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
+    s_frame_dsc.header.cf = LV_COLOR_FORMAT_RGB565A8;
+    s_frame_dsc.header.flags = 0;
+    s_frame_dsc.header.w = width;
+    s_frame_dsc.header.h = height;
+    s_frame_dsc.header.stride = width * 2;
+    s_frame_dsc.data_size = static_cast<uint32_t>(width) * height * 3;
+    s_frame_dsc.data = pixels;
+    if (!s_character) return;
+    int x = 0, y = 0;
+    character_player_placement(&s_player, &x, &y);
+    lv_image_set_src(s_character, &s_frame_dsc);
+    lv_obj_set_pos(s_character, x, y);
+    lv_obj_set_size(s_character, width, height);
+    lv_obj_clear_flag(s_character, LV_OBJ_FLAG_HIDDEN);
+}
+
+void character_release(void) {
+    free(s_frame);
+    s_frame = nullptr;
+    s_frame_dsc.data = nullptr;
 }
 
 // ---- 天气像素图标:WMO 码 → 方块拼画,与整机"积木"图标语言同源 ----
@@ -264,18 +200,6 @@ lv_obj_t *px_container(lv_obj_t *parent, int x, int y, int w, int h) {
     lv_obj_set_style_bg_opa(o, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(o, 0, 0);
     lv_obj_set_style_pad_all(o, 0, 0);
-    return o;
-}
-
-lv_obj_t *px_block(lv_obj_t *parent, int x, int y, int w, int h, uint32_t color) {
-    lv_obj_t *o = lv_obj_create(parent);
-    lv_obj_remove_flag(o, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_pos(o, x, y);
-    lv_obj_set_size(o, w, h);
-    lv_obj_set_style_radius(o, 0, 0);
-    lv_obj_set_style_border_width(o, 0, 0);
-    lv_obj_set_style_pad_all(o, 0, 0);
-    lv_obj_set_style_bg_color(o, lv_color_hex(color), 0);
     return o;
 }
 
@@ -306,10 +230,8 @@ void draw_weather_icon_event(lv_event_t *event) {
             ink.box(dots[i][0], dots[i][1], 3, 3, i == s_spin_phase ? kPhos : kPhosDim);
         return;
     }
-    const uint32_t sun = ui_theme_is_multicolor()
-        ? ui_theme_color_on_dark(UI_COLOR_WARNING) : kPhos;
-    const uint32_t water = ui_theme_is_multicolor()
-        ? ui_theme_color_on_dark(UI_COLOR_SECONDARY) : kPhos;
+    const uint32_t sun = HOME_SUN;
+    const uint32_t water = HOME_INK;
     const uint16_t code = s_wicon_code;
     if (code == 0) {
         // Open solar disc with eight short, balanced rays.
@@ -397,189 +319,166 @@ void refresh_weather_ui(void) {
     }
 }
 
-// ---- 点阵时钟 ----
-// 5×7 字模(行位掩码,bit4=最左列),每个点亮格画一个 4×4 光点(格距 5),
-// 呈现 LED 点阵质感,与磷光锁屏参考图一致。不依赖任何字体文件。
-constexpr int kCell = 5;             // 格距 → 数字 25×35
-constexpr int kDot = 4;              // 光点边长(留 1px 缝出点阵感)
-constexpr int kDigitW = 5 * kCell;   // 25
-constexpr int kClockH = 7 * kCell;   // 35
-constexpr uint8_t kDashGlyphIdx = 10;
-const uint8_t kDigitGlyphs[11][7] = {
-    {0x1F, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1F},  // 0
-    {0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E},  // 1
-    {0x1F, 0x01, 0x01, 0x1F, 0x10, 0x10, 0x1F},  // 2
-    {0x1F, 0x01, 0x01, 0x0F, 0x01, 0x01, 0x1F},  // 3
-    {0x11, 0x11, 0x11, 0x1F, 0x01, 0x01, 0x01},  // 4
-    {0x1F, 0x10, 0x10, 0x1F, 0x01, 0x01, 0x1F},  // 5
-    {0x1F, 0x10, 0x10, 0x1F, 0x11, 0x11, 0x1F},  // 6
-    {0x1F, 0x01, 0x02, 0x04, 0x04, 0x04, 0x04},  // 7
-    {0x1F, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x1F},  // 8
-    {0x1F, 0x11, 0x11, 0x1F, 0x01, 0x01, 0x1F},  // 9
-    {0x00, 0x00, 0x00, 0x0E, 0x00, 0x00, 0x00},  // '-' 占位
-};
-
-// Draw the same pixel glyph directly. A digit no longer owns 10-25 child
-// objects, and a minute change no longer frees/reallocates their styles.
-void draw_digit_event(lv_event_t *event) {
-    auto *slot = static_cast<lv_obj_t *>(lv_event_get_target(event));
-    const char c = *static_cast<const char *>(lv_event_get_user_data(event));
-    lv_area_t origin;
-    lv_obj_get_coords(slot, &origin);
-    lv_draw_rect_dsc_t ink;
-    lv_draw_rect_dsc_init(&ink);
-    ink.bg_color = lv_color_hex(kClock);
-    ink.bg_opa = LV_OPA_COVER;
-    int idx = kDashGlyphIdx;
-    if (c >= '0' && c <= '9') idx = c - '0';
-    for (int r = 0; r < 7; ++r) {
-        for (int col = 0; col < 5; ++col) {
-            if (kDigitGlyphs[idx][r] & (0x10 >> col)) {
-                const int x = origin.x1 + col * kCell, y = origin.y1 + r * kCell;
-                const lv_area_t dot = {x, y, x + kDot - 1, y + kDot - 1};
-                lv_draw_rect(lv_event_get_layer(event), &ink, &dot);
-            }
-        }
-    }
+void place_text_pair(lv_obj_t *clock, const char *clock_text, const lv_font_t *clock_font,
+                     lv_obj_t *date, const char *date_text) {
+    lv_point_t clock_size;
+    lv_point_t date_size;
+    lv_text_get_size(&clock_size, clock_text, clock_font, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+    lv_text_get_size(&date_size, date_text, &buddy_font_16, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+    int clock_x = 0, clock_y = 0, date_x = 0, date_y = 0;
+    home_clock_group_place(clock_size.x, lv_font_get_line_height(clock_font),
+                           date_size.x, lv_font_get_line_height(&buddy_font_16),
+                           &clock_x, &clock_y, &date_x, &date_y);
+    lv_obj_set_pos(clock, clock_x, clock_y);
+    lv_obj_set_pos(date, date_x, date_y);
 }
 
-// 数字槽重绘 + 日期 + 冒号每秒呼吸(时钟区唯一的逐秒动作,只动 opa 不重排)
+// Clock and date are one centered group. Unsynced time is "--:--" in a dim face
+// because the 32px digit font has no dash glyph.
 void update_clock_labels() {
-    char hh[3] = "--";
-    char mm[3] = "--";
-    char date_buf[24];
+    if (!s_lbl_clock || !s_lbl_date) return;
+    char time_buf[8];
+    char date_buf[32];
     const bool valid = home_clock_valid();
+    home_clock_format_time(time_buf, sizeof(time_buf));
     if (valid) {
-        char time_buf[8];
-        home_clock_format_time(time_buf, sizeof(time_buf));
-        hh[0] = time_buf[0];
-        hh[1] = time_buf[1];
-        mm[0] = time_buf[3];
-        mm[1] = time_buf[4];
         char ymd[16];
         char week[8];
         home_clock_format_date(ymd, sizeof(ymd));
         home_clock_format_weekday(week, sizeof(week));
         std::snprintf(date_buf, sizeof(date_buf), "%s %s", ymd, week);
     } else {
-        // 未校时一律显示占位符。时间只能来自 SNTP 或 PC 校时,设备自己没有可信来源。
         std::snprintf(date_buf, sizeof(date_buf), "等待校时");
     }
-
-    // The leading '1' and unsynchronized dash have one empty pixel column.
-    // Shift the whole clock as a group so its visible ink starts at kInfoLeft,
-    // retaining the existing spacing between digits and colon.
-    const int clock_inset = (hh[0] == '1' || hh[0] == '-') ? kCell : 0;
-    for (int i = 0; i < 5; ++i) {
-        const int x = kInfoLeft + kClockSlotOffset[i] - clock_inset;
-        if (s_clk_slots[i] && lv_obj_get_x(s_clk_slots[i]) != x)
-            lv_obj_set_x(s_clk_slots[i], x);
+    if (valid == s_clock_synced && std::strcmp(time_buf, s_clock_text) == 0 &&
+        std::strcmp(date_buf, s_date_text) == 0) {
+        return;
     }
-    const char digits[4] = {hh[0], hh[1], mm[0], mm[1]};
-    const int slot_map[4] = {0, 1, 3, 4};   // 槽 2 是冒号
-    for (int i = 0; i < 4; ++i) {
-        const int slot = slot_map[i];
-        if (s_clk_slots[slot] && s_clk_slot_char[slot] != digits[i]) {
-            s_clk_slot_char[slot] = digits[i];
-            lv_obj_invalidate(s_clk_slots[slot]);
-        }
-    }
+    s_clock_synced = valid;
+    std::snprintf(s_clock_text, sizeof(s_clock_text), "%s", time_buf);
+    std::snprintf(s_date_text, sizeof(s_date_text), "%s", date_buf);
+    const lv_font_t *clock_font = valid ? &ui_digits_32 : &lv_font_montserrat_20;
+    const uint32_t color = valid ? HOME_INK : HOME_INK_DIM;
+    lv_obj_set_style_text_font(s_lbl_clock, clock_font, 0);
+    ui_pixel_text_color(s_lbl_clock, color);
+    ui_pixel_text_color(s_lbl_date, color);
+    ui_pixel_label_set_text(s_lbl_clock, time_buf);
     ui_pixel_label_set_text(s_lbl_date, date_buf);
-    lv_font_glyph_dsc_t first_glyph{};
-    const uint32_t first_codepoint = valid ? static_cast<uint8_t>(date_buf[0]) : 0x7b49; // 等
-    const int date_inset = lv_font_get_glyph_dsc(&buddy_font_16, &first_glyph, first_codepoint, 0)
-        ? first_glyph.ofs_x : 0;
-    // The subset glyph for 等 also has one transparent column inside its box.
-    lv_obj_set_x(s_lbl_date, kInfoLeft - date_inset - (valid ? 0 : 1));
-
-    s_clk_colon_on = !s_clk_colon_on;
-    for (lv_obj_t *dot : s_clk_colon) {
-        if (dot) {
-            lv_obj_set_style_opa(dot, s_clk_colon_on ? LV_OPA_COVER : LV_OPA_30, 0);
-        }
-    }
+    place_text_pair(s_lbl_clock, time_buf, clock_font, s_lbl_date, date_buf);
 }
 
 // 电量画成一个 24×12 的迷你电池:外框 + 按 SOC 伸缩的内条 + 右侧百分比数字。
 // 比单纯的 "78%" 多占了两个对象,但一眼能读出剩余量,是值得的。
 // 顶栏电池与 Wi-Fi 信号都用共享像素构件,与 Launcher/AI语音 顶栏一致。
 void update_battery_label() {
-    ui_pixel_battery_set_on_dark(&s_batt, bsp_battery_soc());
-
+    if (!s_batt.fill || !s_batt.label) return;
+    const int soc = bsp_battery_soc();
     const bool connected = WifiManager::GetInstance().IsConnected();
     int bars = 0;
-    uint32_t color = kOffline;
     if (connected) {
         const int rssi = WifiManager::GetInstance().GetRssi();
         bars = rssi >= -60 ? 3 : (rssi >= -75 ? 2 : 1);
-        color = kOnline;
     }
-    ui_pixel_wifi_bars_set(s_wifi_bars, bars, color);
+    if (soc == s_batt_soc && bars == s_wifi_level) return;
+    s_batt_soc = soc;
+    s_wifi_level = bars;
+    char text[8];
+    uint32_t fill = HOME_INK;
+    if (soc >= 0 && soc <= 100) {
+        std::snprintf(text, sizeof(text), "%d%%", soc);
+        lv_obj_set_width(s_batt.fill, 1 + (17 * soc) / 100);
+        lv_obj_clear_flag(s_batt.fill, LV_OBJ_FLAG_HIDDEN);
+        fill = soc <= 15 ? 0xA33B2B : (soc <= 35 ? 0xC48A2A : 0x2F6B45);
+    } else {
+        std::snprintf(text, sizeof(text), "--");
+        lv_obj_add_flag(s_batt.fill, LV_OBJ_FLAG_HIDDEN);
+    }
+    lv_obj_set_style_bg_color(s_batt.fill, lv_color_hex(fill), 0);
+    ui_pixel_label_set_text(s_batt.label, text);
+    ui_pixel_wifi_bars_set(s_wifi_bars, bars, HOME_INK);
 }
 
-// 天气拆三段:城市(弱) / 天气短语(次) / 温度(强调色 + 20px 数字)。
-// 温度用 montserrat 而不是中文字库,是因为 "24°" 这种字形的数字比中文点阵细腻得多。
+void place_baseline(lv_obj_t *label, int x, int baseline, const lv_font_t *font) {
+    const int top = home_text_top_for_baseline(baseline, lv_font_get_line_height(font), font->base_line);
+    lv_obj_set_pos(label, x, top);
+}
+
+void layout_temperature_row(const char *temp_text, bool show_icon) {
+    if (!s_lbl_temp) return;
+    const lv_font_t *font = &lv_font_montserrat_20;
+    place_baseline(s_lbl_temp, HOME_WEATHER_X, HOME_TEMP_BASELINE, font);
+    lv_point_t size;
+    lv_text_get_size(&size, temp_text, font, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+    const int icon_x = home_weather_icon_x(HOME_WEATHER_X, size.x);
+    const int phrase_x = home_weather_phrase_x(HOME_WEATHER_X, size.x, 22);
+    if (s_wicon_zone) {
+        const int temp_top = lv_obj_get_y(s_lbl_temp);
+        const int icon_y = temp_top + lv_font_get_line_height(font) / 2 - 11;
+        lv_obj_set_pos(s_wicon_zone, icon_x, icon_y);
+        if (show_icon) lv_obj_clear_flag(s_wicon_zone, LV_OBJ_FLAG_HIDDEN);
+        else lv_obj_add_flag(s_wicon_zone, LV_OBJ_FLAG_HIDDEN);
+    }
+    if (s_lbl_wtext) {
+        place_baseline(s_lbl_wtext, phrase_x, HOME_TEMP_BASELINE, &buddy_font_16);
+        lv_obj_set_width(s_lbl_wtext, HOME_SCREEN_W - phrase_x - 8);
+    }
+}
+
+// City, temperature, phenomenon and wind. Age and offline notes stay on the wind line.
 void update_weather_labels(const home_profile_t *prof) {
     if (!s_ui_alive.load() || s_lbl_city == nullptr) return;
-    char pm_line[32];
-    home_air_quality_label(WifiManager::GetInstance().IsConnected(), pm_line, sizeof(pm_line));
-    if (s_lbl_stat) lv_label_set_text(s_lbl_stat, pm_line);
     if (prof->lat[0] == '\0') {
-        lv_label_set_text(s_lbl_city, "未设城市");
-        lv_label_set_text(s_lbl_wtext, "");
-        lv_label_set_text(s_lbl_temp, "--");
-        if (s_lbl_humidity) lv_label_set_text(s_lbl_humidity, "湿度 --");
-        if (s_lbl_feels) lv_label_set_text(s_lbl_feels, "体感 --");
+        ui_pixel_label_set_text(s_lbl_city, "未设城市");
+        ui_pixel_label_set_text(s_lbl_wtext, "");
+        ui_pixel_label_set_text(s_lbl_temp, "--");
+        layout_temperature_row("--", false);
+        wicon_clear();
         return;
     }
+    ui_pixel_label_set_text(s_lbl_city, prof->city);
     home_weather_t w;
     const bool ok = home_weather_get(&w);
-    lv_label_set_text(s_lbl_city, prof->city);
     if (ok && w.valid) {
-        lv_label_set_text(s_lbl_wtext, home_weather_code_text(w.code));
+        ui_pixel_label_set_text(s_lbl_wtext, home_weather_code_text(w.code));
         char t[12];
         std::snprintf(t, sizeof(t), "%d°", static_cast<int>(w.temp_c));
-        lv_label_set_text(s_lbl_temp, t);
-
-        char h[20];
-        std::snprintf(h, sizeof(h), "湿度 %u%%", (unsigned)w.humidity);
-        if (s_lbl_humidity) lv_label_set_text(s_lbl_humidity, h);
-
-        int feels = static_cast<int>(w.temp_c);
-        if (w.temp_c >= 25 && w.humidity > 60) {
-            feels += (w.humidity - 60) / 12;
-        } else if (w.temp_c < 15 && w.wind_kmh > 15) {
-            feels -= (w.wind_kmh - 15) / 10;
-        }
-        char f[20];
-        std::snprintf(f, sizeof(f), "体感 %d°", feels);
-        if (s_lbl_feels) lv_label_set_text(s_lbl_feels, f);
-
+        ui_pixel_label_set_text(s_lbl_temp, t);
+        layout_temperature_row(t, true);
     } else {
-        lv_label_set_text(s_lbl_wtext, s_weather_fetching ? "更新" : "暂无");
-        lv_label_set_text(s_lbl_temp, "--");
-        if (s_lbl_humidity) lv_label_set_text(s_lbl_humidity, "湿度 --");
-        if (s_lbl_feels) lv_label_set_text(s_lbl_feels, "体感 --");
+        ui_pixel_label_set_text(s_lbl_wtext, s_weather_fetching ? "更新" : "");
+        ui_pixel_label_set_text(s_lbl_temp, "--");
+        layout_temperature_row("--", s_weather_fetching);
     }
 }
 
-// 天气卡风级行:风向 + 蒲福风级 (例如:北风 3级)。
+bool weather_sample_is_stale(const home_weather_t &weather, bool connected) {
+    if (!weather.valid) return false;
+    const int64_t now = static_cast<int64_t>(std::time(nullptr));
+    const bool unknown_age = weather.updated_at == 0 || !home_clock_valid();
+    if (unknown_age) return !connected;
+    return now - static_cast<int64_t>(weather.updated_at) >= kWeatherStaleSec;
+}
+
+// Wind, or the offline / age note when the sample should not be read as live.
 void update_wind_line() {
     if (!s_ui_alive.load() || s_lbl_wind == nullptr) return;
-    if (s_lbl_stat) {
-        char line[32];
-        home_air_quality_label(WifiManager::GetInstance().IsConnected(), line, sizeof(line));
-        ui_pixel_label_set_text(s_lbl_stat, line);
+    home_profile_t prof;
+    home_profile_get(&prof);
+    if (prof.lat[0] == '\0') {
+        ui_pixel_label_set_text(s_lbl_wind, "");
+        return;
     }
+    const bool connected = WifiManager::GetInstance().IsConnected();
     home_weather_t w;
+    if (!connected) {
+        ui_pixel_label_set_text(s_lbl_wind, "离线数据");
+        return;
+    }
     if (home_weather_get(&w) && w.valid) {
         char line[40];
         const int64_t now = static_cast<int64_t>(std::time(nullptr));
         const bool unknown_age = w.updated_at == 0 || !home_clock_valid();
-        const bool stale = unknown_age
-            ? !WifiManager::GetInstance().IsConnected()
-            : now - static_cast<int64_t>(w.updated_at) >= kWeatherStaleSec;
-        if (stale) {
+        if (weather_sample_is_stale(w, connected)) {
             char age[24];
             home_weather_age_text(w.updated_at, unknown_age ? 0 : now, age, sizeof(age));
             if (unknown_age) std::snprintf(line, sizeof(line), "%s", age);
@@ -591,72 +490,19 @@ void update_wind_line() {
         }
         ui_pixel_label_set_text(s_lbl_wind, line);
     } else {
-        ui_pixel_label_set_text(s_lbl_wind, "风向 --");
+        ui_pixel_label_set_text(s_lbl_wind, "");
     }
-}
-
-// 底部一行在"操作提示 / 上传提示 / 详情"之间轮换(下键切换),
-// 上传模式优先级最高 —— 那时用户正盯着手机扫码,必须立刻看到 URL。
-// 按键提示用暗色退后(与其他页面一致);IP/PM2.5/上传地址等信息行保持亮色。
-void footer_set(const char *text, const lv_font_t *font, uint32_t color) {
-    if (lv_obj_get_style_text_font(s_lbl_footer, LV_PART_MAIN) != font)
-        lv_obj_set_style_text_font(s_lbl_footer, font, 0);
-    ui_pixel_text_color(s_lbl_footer, color);
-    ui_pixel_label_set_text(s_lbl_footer, text);
-
-}
-
-void update_footer_label() {
-    if (home_upload_active()) {
-        footer_set(home_upload_url(), &lv_font_montserrat_14, kPhos);
-        return;
-    }
-
-    if (s_detail_mode == 1) {
-        footer_set("长按上换图 · 长按下设置", &buddy_font_16, kPhosDim);
-        return;
-    }
-    if (s_detail_mode == 2) {
-        if (!WifiManager::GetInstance().IsConnected()) {
-            footer_set("未连接无线网络", &buddy_font_16, kPhos);
-            return;
-        }
-        home_weather_t w;
-        const bool ok = home_weather_get(&w);
-        const std::string ip = WifiManager::GetInstance().GetIpAddress();
-        char line[48];
-        char age[24] = "暂无天气";
-        if (ok && w.valid) {
-            home_weather_age_text(w.updated_at,
-                                  home_clock_valid() ? static_cast<int64_t>(std::time(nullptr)) : 0,
-                                  age, sizeof(age));
-        }
-        std::snprintf(line, sizeof(line), "%s · 确定刷新", age);
-        footer_set(line, &buddy_font_16, kPhos);
-        return;
-    }
-    if (s_detail_mode == 3) {
-        home_air_quality_t air;
-        if (WifiManager::GetInstance().IsConnected() && home_air_quality_get(&air)) {
-            char line[48];
-            std::snprintf(line, sizeof(line), "PM2.5 %u.%u ug/m3",
-                          (unsigned)(air.pm25_x10 / 10), (unsigned)(air.pm25_x10 % 10));
-            footer_set(line, &lv_font_montserrat_14, kPhos);
-        } else {
-            footer_set("PM2.5 暂无数据", &buddy_font_16, kPhos);
-        }
-        return;
-    }
-    if (s_detail_mode == 4) {
-        footer_set("Open-Meteo/CAMS 估算", &buddy_font_16, kPhos);
-        return;
-    }
-    footer_set("上名片 · 下详情 · 确定应用", &buddy_font_16, kPhosDim);
 }
 
 void apply_profile(const home_profile_t *prof) {
-    lv_label_set_text(s_lbl_name, prof->name[0] ? prof->name : "未设置姓名");
-    lv_label_set_text(s_lbl_sig, prof->signature[0] ? prof->signature : "未设置签名");
+    if (!s_lbl_name) return;
+    if (prof->name[0]) {
+        ui_pixel_label_set_text(s_lbl_name, prof->name);
+        lv_obj_clear_flag(s_lbl_name, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        ui_pixel_label_set_text(s_lbl_name, "");
+        lv_obj_add_flag(s_lbl_name, LV_OBJ_FLAG_HIDDEN);
+    }
     refresh_weather_ui();
 }
 
@@ -669,163 +515,160 @@ lv_obj_t *make_label(lv_obj_t *parent, const lv_font_t *font, uint32_t color,
     return label;
 }
 
-// Passport paper details are drawn on demand without retained child objects.
-void draw_passport_details(lv_event_t *event) {
-    pixel_scene::Ink ink(event);
-    // Open portrait and perforated seam replace retained decoration objects.
-    const uint32_t surface = ui_theme_color_on_dark(UI_COLOR_SURFACE);
-    ink.box(116, 32, 118, 93, surface);
-    ink.box(116, 128, 118, 108, surface);
-    // 9x12 outlined map pin: stepped crown, open center and tapered tip.
-    // Center y=110.5 matches the visible city glyphs (y=104..117).
-    // Draw with the page, avoiding two retained decoration objects.
-    ink.box(kInfoLeft + 2, 105, 5, 1, kPhos);
-    ink.box(kInfoLeft + 1, 106, 1, 1, kPhos); ink.box(kInfoLeft + 7, 106, 1, 1, kPhos);
-    ink.box(kInfoLeft + 0, 107, 1, 4, kPhos); ink.box(kInfoLeft + 8, 107, 1, 4, kPhos);
-    ink.box(kInfoLeft + 3, 108, 3, 2, kPhosDim);
-    ink.box(kInfoLeft + 1, 111, 1, 1, kPhos); ink.box(kInfoLeft + 7, 111, 1, 1, kPhos);
-    ink.box(kInfoLeft + 2, 112, 1, 1, kPhos); ink.box(kInfoLeft + 6, 112, 1, 1, kPhos);
-    ink.box(kInfoLeft + 3, 113, 1, 1, kPhos); ink.box(kInfoLeft + 5, 113, 1, 1, kPhos);
-    ink.box(kInfoLeft + 4, 114, 1, 3, kPhos);
-    for (int y = 34; y < 234; y += 8) ink.box(110, y, 1, 3, kPhosBorder);
-    ink.box(14, 32, 14, 2, kPhosBorder); ink.box(14, 32, 2, 12, kPhosBorder);
-    ink.box(88, 158, 14, 2, kPhosBorder); ink.box(100, 148, 2, 12, kPhosBorder);
-    ink.box(14, 172, 24, 2, kPhos);
-    ink.box(42, 172, 60, 1, kPhosBorder);
-    for (int i = 0; i < 18; ++i) ink.box(14 + i * 5, 226, i % 3 ? 1 : 2, i % 4 ? 5 : 8, kPhosBorder);
-    ink.box(120, 162, 110, 1, kPhosBorder);
+struct HomeBgJpeg {
+    const uint8_t *data;
+    size_t size;
+    size_t pos;
+    uint16_t *stripe;
+    uint16_t width;
+    int origin_x;
+    int origin_y;
+    int clip_bottom;
+    lv_layer_t *layer;
+    bool failed;
+};
+
+std::size_t home_bg_input(JDEC *decoder, uint8_t *buffer, std::size_t requested) {
+    auto *bg = static_cast<HomeBgJpeg *>(decoder->device);
+    if (!bg || bg->pos >= bg->size) return 0;
+    const size_t available = bg->size - bg->pos;
+    if (requested > available) requested = available;
+    if (buffer) std::memcpy(buffer, bg->data + bg->pos, requested);
+    bg->pos += requested;
+    return requested;
+}
+
+int home_bg_output(JDEC *decoder, void *bitmap, JRECT *rectangle) {
+    auto *bg = static_cast<HomeBgJpeg *>(decoder->device);
+    if (!bg || !bitmap || !rectangle || bg->failed) return 0;
+    const int top = bg->origin_y + rectangle->top;
+    if (top > bg->clip_bottom) return 0;
+    const uint16_t block_w = static_cast<uint16_t>(rectangle->right - rectangle->left + 1);
+    const uint16_t block_h = static_cast<uint16_t>(rectangle->bottom - rectangle->top + 1);
+    if (rectangle->right >= bg->width || rectangle->bottom >= HOME_SCREEN_H) {
+        bg->failed = true;
+        return 0;
+    }
+    const auto *bgr = static_cast<const uint8_t *>(bitmap);
+    for (uint16_t y = 0; y < block_h; ++y) {
+        uint16_t *row = bg->stripe + static_cast<size_t>(y) * bg->width;
+        for (uint16_t x = 0; x < block_w; ++x) {
+            const size_t input = (static_cast<size_t>(y) * block_w + x) * 3U;
+            const uint16_t color = static_cast<uint16_t>(
+                ((bgr[input + 2] & 0xf8U) << 8U) |
+                ((bgr[input + 1] & 0xfcU) << 3U) |
+                (bgr[input] >> 3U));
+            row[rectangle->left + x] = color;
+        }
+    }
+    if (rectangle->right + 1U != bg->width) return 1;
+    lv_image_dsc_t image{};
+    image.header.magic = LV_IMAGE_HEADER_MAGIC;
+    image.header.cf = LV_COLOR_FORMAT_RGB565;
+    image.header.w = bg->width;
+    image.header.h = block_h;
+    image.header.stride = bg->width * 2;
+    image.data_size = static_cast<uint32_t>(image.header.stride) * block_h;
+    image.data = reinterpret_cast<const uint8_t *>(bg->stripe);
+    lv_draw_image_dsc_t dsc;
+    lv_draw_image_dsc_init(&dsc);
+    dsc.src = &image;
+    lv_area_t area;
+    area.x1 = bg->origin_x;
+    area.y1 = top;
+    area.x2 = bg->origin_x + bg->width - 1;
+    area.y2 = bg->origin_y + rectangle->bottom;
+    lv_draw_image(bg->layer, &dsc, &area);
+    return 1;
+}
+
+void draw_home_background(lv_event_t *event) {
+    size_t jpg_len = 0;
+    const uint8_t *jpg = character_home_background_jpg(&jpg_len);
+    if (!jpg || !jpg_len) return;
+    auto *work = static_cast<uint8_t *>(std::malloc(4096));
+    auto *stripe = static_cast<uint16_t *>(std::malloc(HOME_SCREEN_W * 16 * sizeof(uint16_t)));
+    if (!work || !stripe) {
+        std::free(work);
+        std::free(stripe);
+        return;
+    }
+    lv_obj_t *screen = static_cast<lv_obj_t *>(lv_event_get_target(event));
+    lv_area_t coords;
+    lv_obj_get_coords(screen, &coords);
+    lv_layer_t *layer = lv_event_get_layer(event);
+    HomeBgJpeg bg{};
+    bg.data = jpg;
+    bg.size = jpg_len;
+    bg.stripe = stripe;
+    bg.width = HOME_SCREEN_W;
+    bg.origin_x = coords.x1;
+    bg.origin_y = coords.y1;
+    bg.clip_bottom = layer ? layer->_clip_area.y2 : coords.y1 + HOME_SCREEN_H - 1;
+    bg.layer = layer;
+    JDEC decoder;
+    if (jd_prepare(&decoder, home_bg_input, work, 4096, &bg) == JDR_OK &&
+        decoder.width == HOME_SCREEN_W && decoder.height == HOME_SCREEN_H) {
+        jd_decomp(&decoder, home_bg_output, 0);
+    }
+    std::free(work);
+    std::free(stripe);
 }
 
 void create_ui() {
     s_screen = lv_obj_create(nullptr);
     lv_obj_set_style_pad_all(s_screen, 0, 0);
     lv_obj_clear_flag(s_screen, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_style_bg_color(s_screen, lv_color_hex(kBg), 0);
+    lv_obj_set_style_bg_color(s_screen, lv_color_hex(HOME_CREAM), 0);
     lv_obj_set_style_border_width(s_screen, 0, 0);
+    lv_obj_add_event_cb(s_screen, draw_home_background, LV_EVENT_DRAW_MAIN, nullptr);
 
-    // ---- 状态栏 (y0..24):Wi-Fi 信号 + 电池,回到最顶部 ----
-    lv_obj_t *top = ui_pixel_top_bar(s_screen);
-    if (ui_theme_get() == UI_THEME_PLAYFUL) {
-        ui_pixel_bg_color(top, kBg);
-        lv_obj_set_style_border_color(top, lv_color_hex(kPhosBorder), 0);
-    }
-    ui_pixel_wifi_bars_create(s_screen, UI_STATUS_WIFI_X, 18, s_wifi_bars);
-    s_batt = ui_pixel_battery_create(s_screen, UI_STATUS_BATTERY_X, 6, kPhos, &lv_font_montserrat_14);
+    ui_pixel_wifi_bars_create(s_screen, HOME_WIFI_X, HOME_WIFI_TOP_Y + 13, s_wifi_bars);
+    s_batt = ui_pixel_battery_create(s_screen, 204, 7, HOME_INK, &lv_font_montserrat_14);
 
-    lv_obj_t *passport = ui_pixel_label(s_screen, "PASSPORT", &lv_font_montserrat_14, kPhosDim);
-    lv_obj_set_pos(passport, 42, 4);
+    lv_obj_t *title = make_label(s_screen, &lv_font_montserrat_14, HOME_INK, LV_TEXT_ALIGN_CENTER);
+    lv_obj_set_style_text_letter_space(title, 1, 0);
+    lv_label_set_text(title, "PASSPORT");
+    const int title_h = lv_font_get_line_height(&lv_font_montserrat_14);
+    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, HOME_TITLE_MID_Y - title_h / 2);
 
-    lv_obj_add_event_cb(s_screen, draw_passport_details, LV_EVENT_DRAW_MAIN, nullptr);
+    s_lbl_clock = make_label(s_screen, &ui_digits_32, HOME_INK, LV_TEXT_ALIGN_LEFT);
+    lv_label_set_text(s_lbl_clock, "--:--");
+    s_lbl_date = make_label(s_screen, &buddy_font_16, HOME_INK_DIM, LV_TEXT_ALIGN_LEFT);
+    lv_label_set_text(s_lbl_date, "等待校时");
 
-    // ---- 左侧区:人像 + 姓名 + 签名 (自由站立，通透无盒) ----
-    // 人像区 96×138
-    lv_obj_t *zone = px_container(s_screen, 12, 30, 96, 138);
-    lv_obj_set_style_border_width(zone, 0, 0);
-    lv_obj_set_style_bg_opa(zone, LV_OPA_TRANSP, 0);
+    s_character = lv_image_create(s_screen);
+    lv_obj_add_flag(s_character, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_style_image_recolor_opa(s_character, LV_OPA_TRANSP, 0);
 
-    s_avatar_img = lv_image_create(zone);
-    lv_obj_set_pos(s_avatar_img, 0, 0);
-    lv_obj_set_size(s_avatar_img, HOME_PORTRAIT_W, HOME_PORTRAIT_H);
-    lv_image_set_inner_align(s_avatar_img, LV_IMAGE_ALIGN_CENTER);
-    // A8 alpha 图以 recolor 色实心填充(LVGL 软渲染快速路径,已核对 lv_draw_sw_img.c)
-    lv_obj_set_style_image_recolor_opa(s_avatar_img, LV_OPA_TRANSP, 0);
-
-    s_portrait_ph = make_label(zone, &buddy_font_16, kPhosDim, LV_TEXT_ALIGN_CENTER);
-    lv_obj_set_width(s_portrait_ph, 92);
-    lv_obj_align(s_portrait_ph, LV_ALIGN_CENTER, 0, 0);
-    lv_label_set_text(s_portrait_ph, "头像未设置");
-
-    s_lbl_name = make_label(s_screen, &buddy_font_16, kPhos, LV_TEXT_ALIGN_LEFT);
-    lv_obj_set_style_text_letter_space(s_lbl_name, UI_LS_BODY, 0);
-    lv_obj_set_size(s_lbl_name, 90, 20);
+    s_lbl_name = make_label(s_screen, &buddy_font_16, HOME_INK, LV_TEXT_ALIGN_CENTER);
+    lv_obj_set_width(s_lbl_name, 200);
     lv_label_set_long_mode(s_lbl_name, LV_LABEL_LONG_MODE_DOTS);
-    lv_obj_set_pos(s_lbl_name, 14, 182);
+    lv_obj_align(s_lbl_name, LV_ALIGN_TOP_MID, 0,
+                 home_text_top_for_baseline(HOME_NICK_BASELINE, lv_font_get_line_height(&buddy_font_16),
+                                            buddy_font_16.base_line));
 
-    s_lbl_sig = make_label(s_screen, &buddy_font_16, kPhosDim, LV_TEXT_ALIGN_LEFT);
-    lv_obj_set_size(s_lbl_sig, 90, 20);
-    lv_label_set_long_mode(s_lbl_sig, LV_LABEL_LONG_MODE_DOTS);
-    lv_obj_set_pos(s_lbl_sig, 14, 204);
-    lv_label_set_text(s_lbl_name, "未设置姓名");
-    lv_label_set_text(s_lbl_sig, "未设置签名");
-
-    // Clock sits 14px below the status bar; date and city form a compact group.
-    for (int i = 0; i < 5; ++i) {
-        s_clk_slots[i] = px_container(s_screen, kInfoLeft + kClockSlotOffset[i], 40,
-                                      i == 2 ? 4 : kDigitW, kClockH);
-        if (i != 2) lv_obj_add_event_cb(s_clk_slots[i], draw_digit_event,
-                                       LV_EVENT_DRAW_MAIN, &s_clk_slot_char[i]);
-    }
-    s_clk_colon[0] = px_block(s_clk_slots[2], 0, 7, 4, 4, kClock);
-    s_clk_colon[1] = px_block(s_clk_slots[2], 0, 21, 4, 4, kClock);
-
-    // Keep 6px between the 35px clock and its date line.
-    s_lbl_date = make_label(s_screen, &buddy_font_16, kPhos, LV_TEXT_ALIGN_LEFT);
-    lv_obj_set_width(s_lbl_date, 114);
-    lv_obj_set_pos(s_lbl_date, kInfoLeft, 81);
-
-    // Four clear pixels separate the outlined pin from the city name.
-    s_lbl_city = make_label(s_screen, &buddy_font_16, kPhosDim, LV_TEXT_ALIGN_LEFT);
-    lv_obj_set_pos(s_lbl_city, 131, 102);
-    lv_obj_set_size(s_lbl_city, 93, 20);
+    s_lbl_city = make_label(s_screen, &buddy_font_16, HOME_INK, LV_TEXT_ALIGN_LEFT);
+    lv_obj_set_width(s_lbl_city, HOME_SCREEN_W - HOME_WEATHER_X - 8);
     lv_label_set_long_mode(s_lbl_city, LV_LABEL_LONG_MODE_DOTS);
+    place_baseline(s_lbl_city, HOME_WEATHER_X, HOME_CITY_BASELINE, &buddy_font_16);
 
-    // ---- 右下环境气象区 (x114..234, y124..236: 经典三行大字版式) ----
-    // 行 1: 天气图标 + 大温度 + 天气状态
-    s_wicon_zone = px_container(s_screen, 116, 135, 22, 22);
-    lv_obj_add_event_cb(s_wicon_zone, draw_weather_icon_event, LV_EVENT_DRAW_MAIN, nullptr);
-    s_lbl_temp = make_label(s_screen, &lv_font_montserrat_20, kTemperature, LV_TEXT_ALIGN_LEFT);
-    lv_obj_set_pos(s_lbl_temp, 142, 134);
-    lv_obj_set_size(s_lbl_temp, 42, 24);
-    lv_label_set_long_mode(s_lbl_temp, LV_LABEL_LONG_MODE_CLIP);
-
-    s_lbl_wtext = make_label(s_screen, &buddy_font_16, kWeatherAccent, LV_TEXT_ALIGN_LEFT);
-    // Three full-width Chinese glyphs need 48px even without tracking.
-    // Bound the height as well: DOTS on a content-height label can still wrap.
-    lv_obj_set_pos(s_lbl_wtext, 186, 137);
-    lv_obj_set_size(s_lbl_wtext, 48, 20);
-    lv_obj_set_style_text_letter_space(s_lbl_wtext, 0, 0);
-    lv_label_set_long_mode(s_lbl_wtext, LV_LABEL_LONG_MODE_DOTS);
-
-    // 三行垂直清晰气象指标 (y=170, 192, 214), 采用 16px buddy_font_16，舒适清晰
-    s_lbl_humidity = make_label(s_screen, &buddy_font_16, kPhosDim, LV_TEXT_ALIGN_LEFT);
-    lv_obj_set_pos(s_lbl_humidity, 118, 170);
-    lv_obj_set_size(s_lbl_humidity, 112, 20);
-    lv_label_set_long_mode(s_lbl_humidity, LV_LABEL_LONG_MODE_DOTS);
-
-    s_lbl_wind = make_label(s_screen, &buddy_font_16, kPhosDim, LV_TEXT_ALIGN_LEFT);
-    lv_obj_set_pos(s_lbl_wind, 118, 192);
-    lv_obj_set_size(s_lbl_wind, 112, 20);
-    lv_label_set_long_mode(s_lbl_wind, LV_LABEL_LONG_MODE_DOTS);
-
-    s_lbl_stat = make_label(s_screen, &buddy_font_16, kPhosDim, LV_TEXT_ALIGN_LEFT);
-    lv_obj_set_pos(s_lbl_stat, 118, 214);
-    lv_obj_set_size(s_lbl_stat, 112, 20);
-    lv_label_set_long_mode(s_lbl_stat, LV_LABEL_LONG_MODE_DOTS);
-
-    s_lbl_feels = nullptr;
-
+    s_lbl_temp = make_label(s_screen, &lv_font_montserrat_20, HOME_INK, LV_TEXT_ALIGN_LEFT);
     lv_label_set_text(s_lbl_temp, "--");
+    s_wicon_zone = px_container(s_screen, HOME_WEATHER_X, 250, 22, 22);
+    lv_obj_add_event_cb(s_wicon_zone, draw_weather_icon_event, LV_EVENT_DRAW_MAIN, nullptr);
+    s_lbl_wtext = make_label(s_screen, &buddy_font_16, HOME_INK, LV_TEXT_ALIGN_LEFT);
+    lv_label_set_long_mode(s_lbl_wtext, LV_LABEL_LONG_MODE_DOTS);
     lv_label_set_text(s_lbl_wtext, "");
-    lv_label_set_text(s_lbl_humidity, "湿度 --");
-    lv_label_set_text(s_lbl_stat, "PM2.5 --");
-    ui_pixel_label_set_text(s_lbl_wind, "风向 --");
+    layout_temperature_row("--", false);
 
-    // ---- 底部艺术底图 (y240..320):A8 alpha 图 + 磷光绿 recolor,全宽出血 ----
-    s_band_img = lv_image_create(s_screen);
-    lv_image_set_src(s_band_img, &s_band_dsc[s_band_index]);
-    lv_obj_set_pos(s_band_img, 0, 240);
-    lv_obj_set_style_image_recolor(s_band_img, lv_color_hex(kBand), 0);
-
-    // ---- 按键提示:底黑条 + 1px 细分隔线 + 提拉 6px 安全边距 ----
-    px_block(s_screen, 0, 292, 240, 1, kPhosBorder);
-    lv_obj_t *strip = px_block(s_screen, 0, 293, 240, 27, kBg);
-    lv_obj_set_style_bg_opa(strip, LV_OPA_COVER, 0);
-    s_lbl_footer = make_label(s_screen, &buddy_font_16, kPhosDim, LV_TEXT_ALIGN_CENTER);
-    lv_obj_set_width(s_lbl_footer, kContentW);
-    lv_obj_align(s_lbl_footer, LV_ALIGN_BOTTOM_MID, 0, -6);
-    lv_label_set_long_mode(s_lbl_footer, LV_LABEL_LONG_MODE_DOTS);
-    lv_label_set_text(s_lbl_footer, "上名片 · 下详情 · 确定应用");
+    s_lbl_wind = make_label(s_screen, &buddy_font_16, HOME_INK_DIM, LV_TEXT_ALIGN_LEFT);
+    lv_obj_set_width(s_lbl_wind, HOME_SCREEN_W - HOME_WEATHER_X - 8);
+    lv_label_set_long_mode(s_lbl_wind, LV_LABEL_LONG_MODE_DOTS);
+    place_baseline(s_lbl_wind, HOME_WEATHER_X, HOME_WIND_BASELINE, &buddy_font_16);
+    lv_label_set_text(s_lbl_wind, "");
 }
+
 
 constexpr uint16_t kJpegMcuHeight = 16;
 constexpr std::size_t kJpegWorkSize = 4096;
@@ -1006,12 +849,40 @@ void toggle_share_view() {
     }
 }
 
-// 长按上键:循环切换底部艺术底图(城市夜景 → 山湖月色;将来加入用户上传槽)。
-void band_art_next(void) {
-    s_band_index = (s_band_index + 1) % 2;
-    if (s_band_img) {
-        lv_image_set_src(s_band_img, &s_band_dsc[s_band_index]);
+void service_character(uint32_t dt_ms) {
+    if (!s_pack_ready || !s_ui_alive.load() || s_share_visible || !app_registry_screen_is_on()) return;
+    home_profile_t prof;
+    home_profile_get(&prof);
+    home_weather_t weather{};
+    const bool have_weather = home_weather_get(&weather);
+    const bool connected = WifiManager::GetInstance().IsConnected();
+    home_trigger_input_t input{};
+    input.profile_empty = prof.name[0] == '\0';
+    input.wifi_connected = connected;
+    input.weather_fetching = s_weather_fetching;
+    input.weather_offline = connected && have_weather && weather_sample_is_stale(weather, connected);
+    const uint32_t now = static_cast<uint32_t>(esp_timer_get_time() / 1000);
+    const character_action_id_t before_shown = s_player.shown;
+    const uint8_t before_frame = s_player.frame;
+    const home_trigger_output_t decision = home_trigger_step(&s_trigger, &input, now);
+    if (decision.show_silhouette) {
+        character_player_set_empty(&s_player, true);
+    } else {
+        if (s_player.empty) character_player_set_empty(&s_player, false);
+        if (decision.notify) character_player_notify(&s_player, decision.event);
+        if (decision.animate) character_player_tick(&s_player, dt_ms);
     }
+    if (s_player.shown == before_shown && s_player.frame == before_frame) return;
+    if (!bsp_lvgl_lock(200)) return;
+    character_hide_locked();
+    bsp_lvgl_unlock();
+    uint16_t width = 0, height = 0;
+    const uint8_t *pixels = nullptr;
+    const bool ready = character_prepare(&width, &height, &pixels);
+    if (!bsp_lvgl_lock(200)) return;
+    if (s_ui_alive.load() && ready) character_commit_locked(width, height, pixels);
+    else character_hide_locked();
+    bsp_lvgl_unlock();
 }
 
 void home_task(void *arg) {
@@ -1032,9 +903,6 @@ void home_task(void *arg) {
                 update_clock_labels();
                 update_battery_label();
                 update_wind_line();
-                // 底部行每秒重算:上传模式下它会把刚拿到的 IP 补进 URL,
-                // 避免"Wi-Fi 刚连上还没拿到地址"时显示成空的 http://。
-                update_footer_label();
                 weather_icon_spin_tick();
             }
             bsp_lvgl_unlock();
@@ -1060,14 +928,8 @@ void home_task(void *arg) {
             home_profile_get(&prof);
             if (std::strcmp(previous_lat, prof.lat) || std::strcmp(previous_lon, prof.lon))
                 s_force_weather.store(true);
-            const bool has = home_profile_has_avatar();
-            esp_err_t err = ESP_FAIL;
-            if (has) err = read_portrait(true);
             if (bsp_lvgl_lock(1000)) {
-                if (s_ui_alive.load()) {
-                    apply_profile(&prof);
-                    apply_avatar(err == ESP_OK);
-                }
+                if (s_ui_alive.load()) apply_profile(&prof);
                 bsp_lvgl_unlock();
             }
         }
@@ -1128,6 +990,7 @@ void home_task(void *arg) {
         // 等满一秒 —— 切入小智/收音机时的过渡黑屏时间显著缩短。
         for (int i = 0; i < 10 && s_home_active.load(); ++i) {
             vTaskDelay(pdMS_TO_TICKS(100));
+            if (s_home_active.load()) service_character(100);
         }
     }
 
@@ -1141,31 +1004,14 @@ void home_init() {
     home_weather_init();
     // 只有 voice 应用调过 time_sync_init();首页自己调一次保证时区已载入(幂等 NVS 读)。
     time_sync_init();
-
-    // LVGL 9 的 header 是位域结构,逐字段赋值比指定初始化器更稳(避免位域初始化顺序问题)。
-    // Indexed colors preserve four foreground tones independently of transparency.
-    s_portrait_dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
-    s_portrait_dsc.header.cf = LV_COLOR_FORMAT_I4;
-    s_portrait_dsc.header.flags = 0;
-    s_portrait_dsc.header.w = HOME_PORTRAIT_W;
-    s_portrait_dsc.header.h = HOME_PORTRAIT_H;
-    s_portrait_dsc.header.stride = HOME_PORTRAIT_W / 2;
-    s_portrait_dsc.data_size = HOME_PORTRAIT_I4_BYTES;
-    s_portrait_dsc.data = s_portrait_pixels;
-
-    // 内置底图(A8,数据在 flash,零 RAM 占用)
-    const uint8_t *band_data[2] = {kBandArtCity, kBandArtMountain};
-    for (int i = 0; i < 2; ++i) {
-        s_band_dsc[i].header.magic = LV_IMAGE_HEADER_MAGIC;
-        s_band_dsc[i].header.cf = LV_COLOR_FORMAT_A8;
-        s_band_dsc[i].header.flags = 0;
-        s_band_dsc[i].header.w = BAND_ART_W;
-        s_band_dsc[i].header.h = BAND_ART_H;
-        s_band_dsc[i].header.stride = BAND_ART_W;
-        s_band_dsc[i].data_size = BAND_ART_W * BAND_ART_H;
-        s_band_dsc[i].data = band_data[i];
-    }
-
+    size_t blob_count = 0;
+    size_t json_len = 0;
+    const character_blob_t *blobs = character_embedded_blobs(&blob_count);
+    const char *json = character_embedded_pack_json(&json_len);
+    s_pack_ready = character_pack_parse(json, json_len, blobs, blob_count, &s_pack) == 0;
+    if (s_pack_ready) character_embedded_fill_sizes(&s_pack);
+    character_player_init(&s_player, s_pack_ready ? &s_pack : nullptr);
+    if (!s_pack_ready) ESP_LOGE(kTag, "default character pack failed to parse");
     ESP_LOGI(kTag, "Home app subsystems ready");
 }
 
@@ -1174,26 +1020,37 @@ void home_start() {
     home_weather_allow_requests();
     s_home_active.store(true);
     s_ui_alive.store(true);
-    s_detail_mode = 0;
     s_share_visible = false;
-
-    // 首屏资料与人像在持锁前读完:SPIFFS 首次挂载可达几十毫秒,不应阻塞 LVGL 任务。
-    // Allocate expanded pixels only when an uploaded portrait actually exists.
+    s_clock_text[0] = '\0';
+    s_date_text[0] = '\0';
+    s_batt_soc = -999;
+    s_wifi_level = -1;
 
     home_profile_t prof;
     home_profile_get(&prof);
-    const bool has_avatar = home_profile_has_avatar();
-    const esp_err_t avatar_err =
-        read_portrait(has_avatar);
+    const uint32_t now = static_cast<uint32_t>(esp_timer_get_time() / 1000);
+    home_trigger_reset(&s_trigger, prof.name[0] == '\0', now);
+    character_player_init(&s_player, s_pack_ready ? &s_pack : nullptr);
+    home_trigger_input_t input{};
+    input.profile_empty = prof.name[0] == '\0';
+    input.wifi_connected = WifiManager::GetInstance().IsConnected();
+    const home_trigger_output_t decision = home_trigger_step(&s_trigger, &input, now);
+    uint16_t width = 0, height = 0;
+    const uint8_t *pixels = nullptr;
+    bool character_ok = false;
+    if (s_pack_ready) {
+        if (decision.show_silhouette) character_player_set_empty(&s_player, true);
+        else if (decision.notify) character_player_notify(&s_player, decision.event);
+        character_ok = character_prepare(&width, &height, &pixels);
+    }
 
     bsp_lvgl_lock(-1);
     if (!s_screen) create_ui();
+    if (character_ok) character_commit_locked(width, height, pixels);
     apply_profile(&prof);
-    apply_avatar(avatar_err == ESP_OK);
     update_clock_labels();
     update_battery_label();
     update_wind_line();
-    update_footer_label();
     lv_scr_load(s_screen);
     bsp_lvgl_unlock();
 
@@ -1240,68 +1097,33 @@ void home_stop() {
         lv_obj_delete(s_screen);
     }
     s_screen = nullptr;
-    s_avatar_img = nullptr;
-    s_portrait_ph = nullptr;
+    s_character = nullptr;
+    s_lbl_clock = nullptr;
     s_lbl_date = nullptr;
     for (lv_obj_t *&bar : s_wifi_bars) bar = nullptr;
     s_batt = {nullptr, nullptr};
-    s_band_img = nullptr;
-    for (lv_obj_t *&slot : s_clk_slots) slot = nullptr;
-    for (lv_obj_t *&dot : s_clk_colon) dot = nullptr;
-    std::memset(s_clk_slot_char, 0, sizeof(s_clk_slot_char));
     s_lbl_name = nullptr;
-    s_lbl_sig = nullptr;
     s_wicon_zone = nullptr;
     s_wicon_visible = false;
     s_wicon_spinning = false;
     s_lbl_city = nullptr;
     s_lbl_wtext = nullptr;
     s_lbl_temp = nullptr;
-    s_lbl_humidity = nullptr;
     s_lbl_wind = nullptr;
-    s_lbl_feels = nullptr;
-    s_lbl_stat = nullptr;
-    s_lbl_footer = nullptr;
     if (s_share_visible) {
         lv_display_t *disp = lv_display_get_default();
         if (disp) lv_display_enable_invalidation(disp, true);
         s_share_visible = false;
     }
-    lv_image_cache_drop(&s_portrait_dsc);
+    lv_image_cache_drop(&s_frame_dsc);
     bsp_lvgl_unlock();
-
-    // 屏已删、任务已退,人像缓冲可以还给堆了 —— 其它应用(小智)正等着
-    // 这块连续内存开 Opus 编码器。dsc.data 一并清掉,避免悬挂引用。
-    if (s_portrait_pixels != nullptr) {
-        free(s_portrait_pixels);
-        s_portrait_pixels = nullptr;
-        s_portrait_dsc.data = nullptr;
-    }
-
-    free(s_portrait_packed);
-    s_portrait_packed = nullptr;
+    character_release();
     ESP_LOGI(kTag, "Home app stopped. Free heap: %u KB",
              (unsigned)(esp_get_free_heap_size() / 1024));
 }
 
 void home_on_key(uint8_t btn, app_btn_event_t event, uint16_t mv) {
     (void)mv;
-
-    // 手机设置与首次开机共用同一个热点入口。
-    if (btn == BSP_BTN_DOWN && event == BTN_EVT_LONG) {
-        app_registry_switch_to(APP_ID_WIFI);
-        return;
-    }
-
-    // 长按 UP = 切换底部艺术底图。
-    if (btn == BSP_BTN_UP && event == BTN_EVT_LONG) {
-        if (s_share_visible) return;
-        bsp_lvgl_lock(-1);
-        band_art_next();
-        bsp_lvgl_unlock();
-        return;
-    }
-
     if (event != BTN_EVT_CLICK) return;
 
     if (s_share_visible && (btn == BSP_BTN_UP || btn == BSP_BTN_DOWN)) {
@@ -1317,23 +1139,9 @@ void home_on_key(uint8_t btn, app_btn_event_t event, uint16_t mv) {
         return;
     }
 
-    // OK 短按 = 打开应用板块。
     if (btn == BSP_BTN_OK) {
         if (s_share_visible) {
             toggle_share_view();
-            return;
-        }
-        if (s_detail_mode == 2) {
-            const int64_t now = esp_timer_get_time() / 1000;
-            bsp_lvgl_lock(-1);
-            if (now - s_manual_weather_ms >= 30000 && WifiManager::GetInstance().IsConnected()) {
-                s_manual_weather_ms = now;
-                s_force_weather.store(true);
-                footer_set("正在更新天气", &buddy_font_16, kPhos);
-            } else {
-                footer_set("请稍后再试", &buddy_font_16, kPhos);
-            }
-            bsp_lvgl_unlock();
             return;
         }
         ESP_LOGI(kTag, "Opening app drawer from Home");
@@ -1341,23 +1149,7 @@ void home_on_key(uint8_t btn, app_btn_event_t event, uint16_t mv) {
         return;
     }
 
-    if (btn == BSP_BTN_UP) {
-        toggle_share_view();
-        return;
-    } else if (btn == BSP_BTN_DOWN) {
-        if (s_share_visible) {
-            toggle_share_view();
-            return;
-        }
-        // 操作提示、手势、网络/天气、PM2.5 单位及数据来源。
-        s_detail_mode = static_cast<uint8_t>((s_detail_mode + 1) % 5);
-    } else {
-        return;
-    }
-
-    bsp_lvgl_lock(-1);
-    update_footer_label();
-    bsp_lvgl_unlock();
+    if (btn == BSP_BTN_UP) toggle_share_view();
 }
 
 }  // namespace
@@ -1366,7 +1158,7 @@ const passport_app_t g_home_app = {
     .id = APP_ID_HOME,
     .name = "首页",
     .en_name = "HOME",
-    .desc = "时钟 · 天气 · 名片 · 上传",
+    .desc = "时钟 · 天气 · 形象",
     .tag = "直连",
     .theme_color = 0xDDB36C,
     .init = home_init,

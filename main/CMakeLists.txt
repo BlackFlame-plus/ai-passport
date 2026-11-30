@@ -77,7 +77,14 @@ idf_component_register(
         "apps/home/home_profile.c"
         "apps/home/home_clock.c"
         "apps/home/home_weather.c"
-        "apps/home/band_art.c"
+        "apps/home/character/character_catalog.c"
+        "apps/home/character/character_pack.c"
+        "apps/home/character/character_player.c"
+        "apps/home/character/character_png.c"
+        "apps/home/character/home_layout.c"
+        "apps/home/character/home_triggers.c"
+        "apps/home/character/character_embed.c"
+        "apps/home/character/miniz/miniz_tinfl.c"
         "apps/home/home_upload.cc"
         "apps/home/app_home.cc"
         "apps/game/game_core.c"
@@ -107,6 +114,7 @@ idf_component_register(
         "apps/voice"
         "apps/xiaozhi"
         "apps/home"
+        "apps/home/character/miniz"
         "apps/game"
         "ui"
         "fonts"
@@ -146,6 +154,13 @@ add_custom_command(OUTPUT "${phone_setup_gz}"
 add_custom_target(phone_setup_gz DEPENDS "${phone_setup_gz}")
 add_dependencies(${COMPONENT_LIB} phone_setup_gz)
 target_add_binary_data(${COMPONENT_LIB} "${phone_setup_gz}" BINARY)
+
+foreach(character_asset
+        wave.rgb565a8 armsdown.rgb565a8 idle_1.rgb565a8 idle_2.rgb565a8 open.rgb565a8
+        silhouette.png pack.json bg-home-240x320-q80.jpg)
+    target_add_binary_data(${COMPONENT_LIB}
+        "apps/home/character/q-portrait-v1/${character_asset}" BINARY)
+endforeach()
 
 if(PASSPORT_RADIO_HLS_TEST)
     target_compile_definitions(${COMPONENT_LIB} PRIVATE PASSPORT_RADIO_HLS_TEST=1)
